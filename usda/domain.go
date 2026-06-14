@@ -2,74 +2,66 @@ package usda
 
 import (
 	"context"
-	"net/url"
+	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes usda as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
+// domain.go exposes the USDA FoodData Central API as a kit Domain.
+//
+// A multi-domain host (ant) enables it with a single blank import:
 //
 //	import _ "github.com/tamnd/usda-cli/usda"
 //
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// usda:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone usda binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
+// The same Domain also builds the standalone usda binary (see cli.NewApp).
 func init() { kit.Register(Domain{}) }
 
-// Domain is the usda driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the usda driver.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, the hostnames a pasted link is matched against,
+// and the identity reused for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "usda",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "usda",
-			Short:  "A command line for usda.",
-			Long: `A command line for usda.
+			Short:  "Query the USDA FoodData Central.",
+			Long: `usda queries api.nal.usda.gov/fdc for food nutrition data.
 
-usda reads public usda data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
-			Site: Host,
+Uses DEMO_KEY by default (30 req/hour). Set USDA_API_KEY for higher limits.
+Output is newline-delimited JSON so it pipes into jq and the rest of your toolchain.`,
+			Site: "fdc.nal.usda.gov",
 			Repo: "https://github.com/tamnd/usda-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `usda page` and
-	// `ant get usda://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// search: search foods by keyword.
+	kit.Handle(app, kit.OpMeta{Name: "search", Group: "read", List: true,
+		Summary: "Search foods by keyword",
+		Args:    []kit.Arg{{Name: "query", Help: "search term (e.g. apple)"}}}, searchFoods)
 
-	// List op: members of a page, the home of `usda links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// usda://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// food: show a single food by FDC ID.
+	kit.Handle(app, kit.OpMeta{Name: "food", Group: "read", Single: true,
+		Summary: "Show a single food by FDC ID",
+		Args:    []kit.Arg{{Name: "id", Help: "FDC ID (e.g. 454004)"}}}, getFood)
+
+	// list: list foods by data type.
+	kit.Handle(app, kit.OpMeta{Name: "list", Group: "read", List: true,
+		Summary: "List foods by data type"}, listFoods)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	c := NewClient()
 	if cfg.UserAgent != "" {
@@ -84,90 +76,109 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	if cfg.Timeout > 0 {
 		c.HTTP.Timeout = cfg.Timeout
 	}
+	// Allow API key override via environment variable.
+	if key, ok := cfg.Env("API_KEY"); ok && key != "" {
+		c.apiKey = key
+	}
 	return c, nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// ─── inputs ──────────────────────────────────────────────────────────────────
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type searchInput struct {
+	Query    string  `kit:"arg" help:"search term"`
+	DataType string  `kit:"flag" help:"data type filter (Foundation, SR Legacy, Branded, Survey)"`
+	Limit    int     `kit:"flag,inherit" help:"max results"`
+	Client   *Client `kit:"inject"`
+}
+
+type foodInput struct {
+	ID     string  `kit:"arg" help:"FDC ID"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
-	Client *Client `kit:"inject"`
+type listInput struct {
+	DataType string  `kit:"flag" help:"data type filter (Foundation, SR Legacy, Branded, Survey)"`
+	Limit    int     `kit:"flag,inherit" help:"max results"`
+	Client   *Client `kit:"inject"`
 }
 
-// --- handlers ---
+// ─── handlers ────────────────────────────────────────────────────────────────
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func searchFoods(ctx context.Context, in searchInput, emit func(*Food) error) error {
+	foods, err := in.Client.Search(ctx, in.Query, in.DataType, in.Limit)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
-	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for _, f := range foods {
+		if err := emit(f); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full usda.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized usda reference: %q", input)
+func getFood(ctx context.Context, in foodInput, emit func(*Food) error) error {
+	id, err := strconv.Atoi(in.ID)
+	if err != nil {
+		return errs.Usage("invalid FDC ID %q: must be a number", in.ID)
 	}
-	return "page", id, nil
+	food, err := in.Client.Food(ctx, id)
+	if err != nil {
+		return mapErr(err)
+	}
+	return emit(food)
+}
+
+func listFoods(ctx context.Context, in listInput, emit func(*Food) error) error {
+	foods, err := in.Client.List(ctx, in.DataType, in.Limit)
+	if err != nil {
+		return mapErr(err)
+	}
+	for _, f := range foods {
+		if err := emit(f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ─── Resolver: pure URI string functions ─────────────────────────────────────
+
+// Classify turns an FDC ID or usda URL into a (type, id) pair.
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", "", errs.Usage("empty food reference")
+	}
+	// Numeric = food ID.
+	if _, err2 := strconv.Atoi(input); err2 == nil {
+		return "food", input, nil
+	}
+	// URL form: https://fdc.nal.usda.gov/food-details/454004/...
+	if strings.Contains(input, "fdc.nal.usda.gov") || strings.Contains(input, "food-details") {
+		parts := strings.Split(input, "/")
+		for i, p := range parts {
+			if p == "food-details" && i+1 < len(parts) {
+				return "food", parts[i+1], nil
+			}
+		}
+	}
+	return "food", input, nil
 }
 
 // Locate is the inverse: the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	if uriType != "food" {
 		return "", errs.Usage("usda has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	return fmt.Sprintf("https://fdc.nal.usda.gov/food-details/%s/nutrients", id), nil
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// mapErr converts library errors into kit error kinds.
 func mapErr(err error) error {
+	if errors.Is(err, ErrNotFound) {
+		return errs.NotFound("%s", err.Error())
+	}
 	return err
 }
