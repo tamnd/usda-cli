@@ -1,0 +1,10 @@
+title       = "usda"
+baseURL     = "https://usda-cli.tamnd.com/"
+description = "A command line for usda."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/usda-cli"
